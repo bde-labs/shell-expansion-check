@@ -1,0 +1,247 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from shell_expansion_check import cli
+from shell_expansion_check.tokenizer import Classification, classify_command
+
+
+class ClassifierTests(unittest.TestCase):
+    def test_brace_list(self) -> None:
+        self.assertEqual(classify_command('echo {a,b}'), Classification('expands', ('brace-expansion',)))
+
+    def test_brace_integer_range(self) -> None:
+        self.assertEqual(classify_command('echo {1..3}'), Classification('expands', ('brace-expansion',)))
+
+    def test_brace_negative_range(self) -> None:
+        self.assertEqual(classify_command('echo {-3..3}'), Classification('expands', ('brace-expansion',)))
+
+    def test_brace_letter_step(self) -> None:
+        self.assertEqual(classify_command('echo {a..e..2}'), Classification('expands', ('brace-expansion',)))
+
+    def test_brace_empty_item(self) -> None:
+        self.assertEqual(classify_command('find . {-delete,}'), Classification('expands', ('brace-expansion',)))
+
+    def test_parameter_name(self) -> None:
+        self.assertEqual(classify_command('echo $HOME'), Classification('expands', ('parameter-expansion',)))
+
+    def test_parameter_digit(self) -> None:
+        self.assertEqual(classify_command('echo $1'), Classification('expands', ('parameter-expansion',)))
+
+    def test_parameter_quoted_braces(self) -> None:
+        self.assertEqual(classify_command('echo "${HOME}"'), Classification('expands', ('parameter-expansion',)))
+
+    def test_parameter_default(self) -> None:
+        self.assertEqual(classify_command('ls ${d:-/etc}'), Classification('expands', ('parameter-expansion',)))
+
+    def test_parameter_assignment(self) -> None:
+        self.assertEqual(classify_command('echo ${x:=}'), Classification('expands', ('parameter-expansion',)))
+
+    def test_parameter_pid(self) -> None:
+        self.assertEqual(classify_command('echo $$'), Classification('expands', ('parameter-expansion',)))
+
+    def test_command_substitution_quoted(self) -> None:
+        self.assertEqual(classify_command('echo "$(date)"'), Classification('expands', ('command-substitution',)))
+
+    def test_command_substitution_args(self) -> None:
+        self.assertEqual(classify_command('echo $(date +%s)'), Classification('expands', ('command-substitution',)))
+
+    def test_glob_star(self) -> None:
+        self.assertEqual(classify_command('ls *.md'), Classification('expands', ('unquoted-glob',)))
+
+    def test_glob_question(self) -> None:
+        self.assertEqual(classify_command('ls a?.txt'), Classification('expands', ('unquoted-glob',)))
+
+    def test_multiple_classes(self) -> None:
+        self.assertEqual(classify_command('echo {a,b} $HOME *'), Classification('expands', ('brace-expansion', 'parameter-expansion', 'unquoted-glob')))
+
+    def test_literals(self) -> None:
+        cases = ['ls -la', "find . -name '*.md'", "ls '*.md'", 'echo "{a,b}"', 'echo "a ~ b * c"', "grep -E 'a{1,3}' f.txt", r'ls \*.md', r'echo \{a,b\}', 'echo {}', 'echo {id}', 'echo {a..1}', '[ -f foo ]', "awk '{print $1}' f.txt", 'ls -la | wc -l > out.txt', '', ' \t']
+        for command in cases:
+            with self.subTest(command=command):
+                self.assertEqual(classify_command(command), Classification('literal', ()))
+
+    def test_tilde(self) -> None:
+        self.assertEqual(classify_command('echo ~'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_arithmetic_brackets(self) -> None:
+        self.assertEqual(classify_command('echo $[1+2]'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_double_bracket_conditions_are_unknown(self) -> None:
+        for command in ("[[ 'a[$(printf EXPANDED >&2)0]' -eq 0 ]]", '[[ -f a ]]',
+                        'echo before; [[ 1 -eq 1 ]]', '[[ "$value" == x ]]'):
+            with self.subTest(command=command):
+                self.assertEqual(classify_command(command), Classification('unknown', ('unsupported-syntax',)))
+        self.assertEqual(classify_command("echo '[[ harmless ]]'"), Classification('literal', ()))
+
+    def test_quoted_operands_of_evaluators_are_unknown(self) -> None:
+        commands = ["eval 'echo $HOME'", "e''val 'echo $HOME'", r"\eval 'echo $HOME'",
+                    "command eval 'echo $HOME'", "let 'x[$(printf HIT >&2)0]'",
+                    "test -v 'a[$(printf HIT >&2)0]'", "[ -v 'a[$(printf HIT >&2)0]' ]",
+                    "printf -v 'a[$(printf HIT >&2)0]' x", "bash -c 'echo $HOME'",
+                    "unset 'a[$(printf HIT >&2)0]'", ". 'script'"]
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(classify_command(command), Classification('unknown', ('unsupported-syntax',)))
+        self.assertEqual(classify_command("printf '%s' '$HOME'"), Classification('literal', ()))
+
+    def test_dot_after_reserved_words_and_attached_printf_destination_are_unknown(self) -> None:
+        for command in ("if . 'script'; then true; fi", "while true; do . 'script'; done",
+                        "printf -v'x[$(printf HIT >&2)0]' %s value"):
+            with self.subTest(command=command):
+                self.assertEqual(classify_command(command), Classification('unknown', ('unsupported-syntax',)))
+        self.assertEqual(classify_command('find . files'), Classification('literal', ()))
+
+    def test_wait_destination_can_reevaluate_array_subscript(self) -> None:
+        for command in ("sleep 0.01 & wait -n -p 'a[$(printf marker >&2)0]'",
+                        "wait -p'a[$(printf marker >&2)0]'", 'wait 123'):
+            with self.subTest(command=command):
+                self.assertEqual(classify_command(command), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_long_command_is_unknown_before_tokenization(self) -> None:
+        self.assertEqual(classify_command('a' * 4097), Classification('unknown', ('unsupported-syntax',)))
+        self.assertEqual(classify_command('a' * 4096), Classification('literal', ()))
+
+    def test_brackets_with_quoted_space(self) -> None:
+        self.assertEqual(classify_command('echo [a" "b]'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_brace_with_space(self) -> None:
+        self.assertEqual(classify_command('echo {a, b}'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_assignment_tilde(self) -> None:
+        self.assertEqual(classify_command('x="a b":~'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_brace_process_substitution(self) -> None:
+        self.assertEqual(classify_command('echo {a,<(x)}'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_bracket_word(self) -> None:
+        self.assertEqual(classify_command('echo []a]'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_bracket_glob(self) -> None:
+        self.assertEqual(classify_command('ls [ab].txt'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_arithmetic_substitution(self) -> None:
+        self.assertEqual(classify_command('echo $((2*3))'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_ansi_quote(self) -> None:
+        self.assertEqual(classify_command("echo $'x'"), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_locale_quote(self) -> None:
+        self.assertEqual(classify_command('echo $"x"'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_backticks(self) -> None:
+        self.assertEqual(classify_command('echo `ls`'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_process_substitution(self) -> None:
+        self.assertEqual(classify_command('diff <(sort a) <(sort b)'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_heredoc(self) -> None:
+        self.assertEqual(classify_command('cat <<EOF'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_parameter_length(self) -> None:
+        self.assertEqual(classify_command('echo ${#x}'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_nested_parameter(self) -> None:
+        self.assertEqual(classify_command('echo ${x:-$(date)}'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_nested_command(self) -> None:
+        self.assertEqual(classify_command('echo $(echo $HOME)'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_comment(self) -> None:
+        self.assertEqual(classify_command('echo foo #bar'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_quoted_exclamation(self) -> None:
+        self.assertEqual(classify_command('echo "!x"'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_quoted_backslash(self) -> None:
+        self.assertEqual(classify_command('echo "a\\b"'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_non_ascii_brace(self) -> None:
+        self.assertEqual(classify_command('echo {1..٣}'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_incomplete_command(self) -> None:
+        self.assertEqual(classify_command('echo $(ls'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_incomplete_parameter(self) -> None:
+        self.assertEqual(classify_command('echo ${x'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_prior_expansion(self) -> None:
+        self.assertEqual(classify_command('echo * ~'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_delete_character(self) -> None:
+        self.assertEqual(classify_command('echo \x7f'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_unicode_separator(self) -> None:
+        self.assertEqual(classify_command('echo \u2028'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_escaped_tab(self) -> None:
+        self.assertEqual(classify_command('echo \\\t'), Classification('unknown', ('unsupported-syntax',)))
+
+    def test_unterminated_single_quote(self) -> None:
+        self.assertEqual(classify_command("echo 'abc"), Classification('unknown', ('unterminated-quote',)))
+
+    def test_unterminated_double_quote(self) -> None:
+        self.assertEqual(classify_command('echo "abc'), Classification('unknown', ('unterminated-quote',)))
+
+    def test_unterminated_escape(self) -> None:
+        self.assertEqual(classify_command('echo abc\\'), Classification('unknown', ('unterminated-escape',)))
+
+    def test_decision_table(self) -> None:
+        path = Path(__file__).parent.parent / 'samples' / 'pr-30338-table.json'
+        rows = json.loads(path.read_text(encoding='utf-8'))
+        for row in rows:
+            with self.subTest(command=row['command']):
+                result = classify_command(row['command'])
+                if row['verdict'] == 'literal':
+                    self.assertEqual(result.verdict, 'literal')
+                else:
+                    self.assertNotEqual(result.verdict, 'literal')
+
+
+class CliTests(unittest.TestCase):
+    def run_cli(self, data: bytes, args: list[str] | None = None) -> tuple[int, str, str]:
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = cli.main(args if args is not None else [], io.BytesIO(data))
+        return status, output.getvalue(), errors.getvalue()
+
+    def test_lines_and_crlf(self) -> None:
+        self.assertEqual(self.run_cli(b'a\r\nb\n'), (0, '1: literal: none\n2: literal: none\nSummary: 2 literal, 0 expands, 0 unknown\n', ''))
+
+    def test_empty_input_has_no_command_lines(self) -> None:
+        self.assertEqual(self.run_cli(b''), (0, 'Summary: 0 literal, 0 expands, 0 unknown\n', ''))
+        self.assertEqual(self.run_cli(b'\n'), (0, '1: literal: none\nSummary: 1 literal, 0 expands, 0 unknown\n', ''))
+
+    def test_other_line_terminators_and_invalid_utf8(self) -> None:
+        for data in [b'echo x\vecho y', b'echo \xff', b'echo x\fecho y', 'echo \u0085\u2028'.encode()]:
+            with self.subTest(data=data):
+                self.assertEqual(self.run_cli(data), (1, '1: unknown: unsupported-syntax\nSummary: 0 literal, 0 expands, 1 unknown\n', ''))
+
+    def test_mixed_and_nested(self) -> None:
+        status, output, errors = self.run_cli(b'echo *\nls\n' + b'$(' * 1000)
+        self.assertEqual((status, errors), (1, ''))
+        self.assertEqual(output, '1: expands: unquoted-glob\n2: literal: none\n3: unknown: unsupported-syntax\nSummary: 1 literal, 1 expands, 1 unknown\n')
+
+    def test_thousand_nested_substitutions(self) -> None:
+        self.assertEqual(self.run_cli(b'$(' * 1000), (1, '1: unknown: unsupported-syntax\nSummary: 0 literal, 0 expands, 1 unknown\n', ''))
+
+    def test_errors(self) -> None:
+        for args in [['--bad'], ['a', 'b'], ['missing-file-for-shell-expansion-check'], ['.']]:
+            with self.subTest(args=args):
+                status, output, errors = self.run_cli(b'', args)
+                self.assertEqual((status, output), (2, ''))
+                self.assertTrue(errors)
+
+    def test_text_input_and_unexpected_classifier_error(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), patch.object(cli, 'classify_command', side_effect=RuntimeError):
+            status = cli.main(['-'], io.StringIO('hello'))
+        self.assertEqual(status, 1)
+        self.assertEqual(output.getvalue(), '1: unknown: unsupported-syntax\nSummary: 0 literal, 0 expands, 1 unknown\n')
+
+
+if __name__ == '__main__':
+    unittest.main()
