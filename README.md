@@ -1,5 +1,9 @@
 # shell-expansion-check
 
-Open-source tool published by BDE.
+This offline tool checks Bash command lines against a small allowlist of syntax and expansion patterns. Anything outside the allowlist is unknown. Treat unknown like expands and ask a person. This tool does not judge whether a command is safe. Use it as one layer alongside keeping an agent's permission prompts on.
 
-From this folder, `bash check` runs the tests.
+Bash double-bracket conditionals are classified as unknown because their arithmetic operands can expand quoted text.
+
+Run `python3 -B -m shell_expansion_check.cli [FILE]` from this directory. Omit the file or use `-` to read standard input. Each line gets a verdict and the tool prints a summary. The exit status is 0 for all literal lines, 1 if any line expands or is unknown, and 2 for input or usage errors.
+
+Run `bash check` to run the tests and a smoke check.
