@@ -1,0 +1,16 @@
+[
+  {"command":"echo {1..3}","verdict":"expands","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"ls *.md","verdict":"expands","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"ls ${d:-/etc}","verdict":"expands","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"ls \"$HOME\"","verdict":"expands","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"echo $'x'","verdict":"expands","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"ls -la","verdict":"literal","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"find . -name '*.md'","verdict":"literal","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"ls '*.md'","verdict":"literal","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"echo \"{a,b}\"","verdict":"literal","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"grep -E 'a{1,3}' f.txt","verdict":"literal","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"find . {-delete,}","verdict":"expands","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"ls \\*.md","verdict":"literal","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"echo {}","verdict":"literal","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"},
+  {"command":"echo {id}","verdict":"literal","citation":"https://github.com/google-gemini/gemini-cli/pull/30338"}
+]
